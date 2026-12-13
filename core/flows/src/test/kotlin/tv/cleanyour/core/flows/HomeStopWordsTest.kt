@@ -137,4 +137,43 @@ class HomeStopWordsTest {
         assertEquals(StopCase.HOME_OTHER_LAUNCHER, card.case)
         assertTrue(card.body.startsWith("STOP_HOME_OTHER_LAUNCHER_BODY"), card.body)
     }
+
+    // The engine's journal for a launcher install refused by PackageManager (exit 1 + stderr).
+    private fun installRefused(h: Harness, stderr: String) {
+        h.setupPlan = h.plan(listOf(Op.Disable(adPkg), install), takeover = true)
+        val step = h.setupPlan.steps.single { it.op is Op.InstallStream }
+        h.engine.onStart = { p ->
+            h.journal.append(JournalRecord.Begin(p.id, step.index, step.op, emptyList(), null, Samples.NOW_MS))
+            h.journal.append(JournalRecord.Failed(p.id, step.index, 1, "exit 1", stderr))
+            finish(p, RunStatus.COMPLETED_WITH_SKIPS, HomeOutcome.VERIFY_FAILED)
+        }
+    }
+
+    // Issue #19305: another copy of com.gathin.tvhome (higher versionCode or different signing key,
+    // including an orphaned install on another TV user) blocked the install. The card explains the
+    // conflict instead of the generic "couldn't take over" wording.
+    @Test fun issue19305LauncherConflictSaysToUninstallExistingCopy() = runTest(timeout = 30.seconds) {
+        for (stderr in listOf(
+            "INSTALL_FAILED_VERSION_DOWNGRADE: Downgrade detected: Update version code 9 is older than current 19 (on the TV but not installed for user 0, installed for 1 other user)",
+            "INSTALL_FAILED_UPDATE_INCOMPATIBLE: Existing package com.gathin.tvhome signatures do not match newer version",
+        )) {
+            val h = Harness()
+            h.sessions.allowPromptFor[HOST] = "AB:CD:7F:2A"
+            installRefused(h, stderr)
+            val card = stopCard(h)
+            assertEquals(StopCase.HOME_UNKNOWN, card.case, stderr)
+            assertEquals("STOP_HOME_LAUNCHER_CONFLICT_BODY", card.body, stderr)
+            assertTrue(card.primary.startsWith("STOP_HOME_UNKNOWN_PRIMARY"), card.primary)
+        }
+    }
+
+    // Another install refusal (not a version/signature conflict) keeps the plain card.
+    @Test fun anotherInstallRefusalKeepsThePlainCard() = runTest(timeout = 30.seconds) {
+        val h = Harness()
+        h.sessions.allowPromptFor[HOST] = "AB:CD:7F:2A"
+        installRefused(h, "INSTALL_FAILED_USER_RESTRICTED: Install canceled by user")
+        val card = stopCard(h)
+        assertEquals(StopCase.HOME_UNKNOWN, card.case)
+        assertEquals("STOP_HOME_UNKNOWN_BODY{launcher=}", card.body)
+    }
 }

@@ -47,6 +47,7 @@ import tv.cleanyour.core.planner.PlanSummary
 import tv.cleanyour.core.planner.Step
 import tv.cleanyour.core.planner.StockHome
 import tv.cleanyour.core.planner.SwitchOffRule
+import tv.cleanyour.core.probe.InstalledApk
 import tv.cleanyour.core.probe.InstalledApkReader
 import tv.cleanyour.core.probe.ProbeException
 import tv.cleanyour.core.probe.Prober
@@ -757,7 +758,7 @@ class DefaultEngine(
             is Transfer.Pull -> { run.thumbnail = session.pull(t.src, t.maxBytes) }
             is Transfer.StreamInstall -> when (val o = session.installStream(t.src, t.size)) {
                 InstallOutcome.Installed -> {}
-                is InstallOutcome.Failed -> return Outcome.Refused(1, "${o.code}: ${o.detail}")
+                is InstallOutcome.Failed -> return installRefused(session, op, o)
             }
             null -> {}
         }
@@ -807,21 +808,45 @@ class DefaultEngine(
         return Outcome.Failed(AdbError.Policy.GuardFailed(-1, "installed apk sha256 ${expected.hex}, got $got"), "verify: installed apk sha256 ${expected.hex}, got $got")
     }
 
+    // Issue #19305: Android refuses installing the bundled launcher with
+    // INSTALL_FAILED_VERSION_DOWNGRADE or INSTALL_FAILED_UPDATE_INCOMPATIBLE when another build of
+    // the same package is already on the TV, including an orphaned copy left on a secondary Android
+    // user (User 0 installed=false, User 10 installed=true). Reuse the RFC-INSTALL-1 read-only
+    // InstalledApkReader once on those codes so the diagnostics log and report's step line name the
+    // per-user state; a probe that cannot say leaves the refusal text as it was.
+    private suspend fun installRefused(session: TvSession, op: Op, o: InstallOutcome.Failed): Outcome {
+        val base = "${o.code}: ${o.detail}"
+        if (op !is Op.InstallStream || o.code !in CONFLICT_INSTALL_CODES) return Outcome.Refused(1, base)
+        val state = readInstalledApkState(session, op.pkg) ?: return Outcome.Refused(1, base)
+        val extra = when (state.cause) {
+            InstalledApk.Cause.NOT_INSTALLED_FOR_USER_0,
+            InstalledApk.Cause.HIDDEN_FOR_USER_0 -> " (${state.why()})"
+            else -> ""
+        }
+        return Outcome.Refused(1, "$base$extra")
+    }
+
     // RFC-INSTALL-1: twenty reports from Google TVs on Android 11 and 12 ended "got no readable apk"
     // with nothing to say why. One more read-only call, only on that path: the cause in fixed words
     // for the failure (the report's step line) and one diagnostics line with the counts, exit codes,
     // user ids and state flags (no path, no hash). It never turns the failure into a pass. A probe
     // that cannot say (an older prober, a firmware printing something else) leaves the words as before.
-    private suspend fun unreadableApk(session: TvSession, pkg: PackageName): String? {
+    private suspend fun unreadableApk(session: TvSession, pkg: PackageName): String? =
+        readInstalledApkState(session, pkg)?.why()
+
+    private suspend fun readInstalledApkState(session: TvSession, pkg: PackageName): InstalledApk? {
         val reader = prober as? InstalledApkReader ?: return null
         val state = try {
             reader.installedApk(session, pkg)
         } catch (e: ProbeException) {
             log("engine: install check of ${pkg.value}: its state could not be read (${e.stage.name.lowercase()})")
             return null
+        } catch (e: AdbException) {
+            log("engine: install check of ${pkg.value}: its state could not be read (no answer)")
+            return null
         }
         log("engine: install check of ${pkg.value}: ${state.summary()}")
-        return state.why()
+        return state
     }
 
     // Verify and probe reads: idempotent, so the session may retry them.
@@ -1213,6 +1238,9 @@ class DefaultEngine(
         // The journal's Failed text for a streamed install the TV ended with a protocol error while
         // the connection stayed up (issues #80, #367).
         const val STREAM_FAILED = "streamed install failed, the TV is still connected: "
+        // PackageManager codes when an existing copy of the package (newer versionCode or different
+        // signing key, possibly orphaned on a secondary user) blocks installation (issue #19305).
+        val CONFLICT_INSTALL_CODES = setOf("INSTALL_FAILED_VERSION_DOWNGRADE", "INSTALL_FAILED_UPDATE_INCOMPATIBLE")
         val SETTINGS_APPS = setOf("com.android.settings", "com.android.tv.settings")
     }
 }

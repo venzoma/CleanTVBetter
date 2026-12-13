@@ -18,6 +18,7 @@ import tv.cleanyour.core.discovery.Discovery
 import tv.cleanyour.core.discovery.DiscoveryEvent
 import tv.cleanyour.core.discovery.DiscoverySource
 import tv.cleanyour.core.discovery.FoundTv
+import tv.cleanyour.core.engine.DefaultEngine
 import tv.cleanyour.core.engine.Engine
 import tv.cleanyour.core.engine.HomeOutcome
 import tv.cleanyour.core.engine.InstallStorage
@@ -1823,6 +1824,14 @@ class SetupMachine(
             wifiCard = false
             return card(StopCase.HOME_UNKNOWN, f.plan.id, args = mapOf("free" to free), body = CopyKey.STOP_HOME_LOW_STORAGE_BODY)
         }
+        // Issue #19305: Android refused to install the bundled launcher because another build of
+        // com.gathin.tvhome is already on the TV (higher versionCode, different signing key, or an
+        // orphaned copy left on another TV user profile). The switch never opened, so the card
+        // explains the conflict instead of the generic "couldn't take over" message.
+        if (launcherInstallConflict(failure)) {
+            wifiCard = false
+            return card(StopCase.HOME_UNKNOWN, f.plan.id, body = CopyKey.STOP_HOME_LAUNCHER_CONFLICT_BODY)
+        }
         val other = otherLauncherName()
         // Issue #375: "Try with the wizard off" is never offered. The planner switches the wizard off
         // only inside the home screen switch, on a profile with the wizard quirk, and then this run
@@ -1880,6 +1889,19 @@ class SetupMachine(
         if (op.pkg != Launcher.pkg) return null
         val free = InstallStorage.freeMbIn(failure.stderrHead) ?: return null
         return free.takeIf { InstallStorage.low(it, op.blob.size) }
+    }
+
+    // Issue #19305: Android refused to install the bundled launcher because another copy of
+    // com.gathin.tvhome (newer versionCode or different signing key, possibly on another user)
+    // is already on the TV.
+    private fun launcherInstallConflict(failure: LastFailure?): Boolean {
+        val pkg = when (val op = failure?.op) {
+            is Op.InstallStream -> op.pkg
+            is Op.Install -> op.pkg
+            else -> return false
+        }
+        if (pkg != Launcher.pkg) return false
+        return DefaultEngine.CONFLICT_INSTALL_CODES.any { it in failure.stderrHead }
     }
 
     // The home screen apps the person installed that claim Home, when the switch's check read the
